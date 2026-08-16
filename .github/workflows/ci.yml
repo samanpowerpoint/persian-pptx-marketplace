@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  # Safe placeholder values — CI runs against ephemeral service containers,
+  # never a real environment. See .env.example for what these mean.
+  DATABASE_URL: postgresql://marketplace:marketplace_ci@localhost:5432/marketplace
+  REDIS_URL: redis://localhost:6379
+  MEILISEARCH_HOST: http://localhost:7700
+  MEILISEARCH_API_KEY: ci_key
+  STORAGE_ENDPOINT: http://localhost:9000
+  STORAGE_ACCESS_KEY_ID: marketplace
+  STORAGE_SECRET_ACCESS_KEY: marketplace_ci
+  STORAGE_BUCKET_PRIVATE: product-originals
+  STORAGE_BUCKET_PUBLIC: product-previews
+  CDN_BASE_URL: http://localhost:9000/product-previews
+  JWT_ACCESS_SECRET: ci_only_secret_ci_only_secret_ci
+  JWT_REFRESH_SECRET: ci_only_secret_ci_only_secret_ci_2
+  NEXT_PUBLIC_API_BASE_URL: http://localhost:4000/api/v1
+  NEXT_PUBLIC_SITE_URL: http://localhost:3000
+
+jobs:
+  lint-typecheck-test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: marketplace
+          POSTGRES_PASSWORD: marketplace_ci
+          POSTGRES_DB: marketplace
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U marketplace"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Dependency audit (blocks on high/critical — §6)
+        run: pnpm audit --audit-level=high
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+
+      - name: Run migrations against CI database
+        run: pnpm --filter @marketplace/database exec prisma migrate deploy
+
+      - name: Unit + integration tests
+        run: pnpm test
+
+      - name: Format check
+        run: pnpm format:check
+
+  build:
+    needs: lint-typecheck-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - run: pnpm build

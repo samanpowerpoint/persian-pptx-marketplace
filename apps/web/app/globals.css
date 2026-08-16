@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Values mirror packages/config/design-tokens.json `color.light` /
+ * `color.dark` exactly — see docs/design-tokens.md. CSS custom properties
+ * can't read a JSON file at build time without a preprocessing step we
+ * don't need yet, so these are kept in sync by hand; a Phase 1 build step
+ * can generate this block from the token file directly if drift ever
+ * becomes a real problem.
+ */
+:root {
+  --color-background: #ffffff;
+  --color-surface: #fafafa;
+  --color-surface-raised: #ffffff;
+  --color-foreground: #18181b;
+  --color-foreground-muted: #71717a;
+  --color-border: #e4e4e7;
+  --color-border-strong: #d4d4d8;
+}
+
+.dark {
+  --color-background: #0e0e10;
+  --color-surface: #18181b;
+  --color-surface-raised: #27272a;
+  --color-foreground: #fafafa;
+  --color-foreground-muted: #a1a1aa;
+  --color-border: #3f3f46;
+  --color-border-strong: #52525b;
+}
+
+* {
+  border-color: var(--color-border);
+}
+
+html,
+body {
+  background-color: var(--color-background);
+  color: var(--color-foreground);
+}
+
+body {
+  min-height: 100vh;
+}
+
+:focus-visible {
+  outline: 2px solid theme("colors.accent.600");
+  outline-offset: 2px;
+}

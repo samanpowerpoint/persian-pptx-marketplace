@@ -1,0 +1,19 @@
+{
+  "name": "@marketplace/config",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.js",
+  "files": [
+    "base.tsconfig.json",
+    "eslint-preset.js",
+    "prettier-preset.js",
+    "jest-preset.js",
+    "design-tokens.json"
+  ],
+  "dependencies": {
+    "@typescript-eslint/eslint-plugin": "^8.11.0",
+    "@typescript-eslint/parser": "^8.11.0",
+    "eslint-config-prettier": "^9.1.0",
+    "eslint-plugin-import": "^2.31.0"
+  }
+}

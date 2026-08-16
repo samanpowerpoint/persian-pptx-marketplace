@@ -1,0 +1,528 @@
+// ============================================================================
+// Persian PowerPoint Marketplace — Database Schema
+//
+// Implements SRS §4 (Database Design). Every non-obvious modeling decision
+// is commented at the point it's made, cross-referenced to the SRS section
+// that justifies it, so this file stays legible on its own a year from now.
+// ============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgvector(map: "vector"), pg_trgm]
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum UserRole {
+  CUSTOMER
+  ADMIN
+}
+
+enum ProductStatus {
+  DRAFT // uploaded, still being processed by the worker pipeline (§3.1)
+  PROCESSING // preview/thumbnail/webp/metadata/search-index jobs in flight
+  READY // processing complete, awaiting admin publish decision
+  PUBLISHED
+  ARCHIVED // soft-hidden from storefront without deleting purchase history
+}
+
+enum PreviewVariant {
+  THUMBNAIL
+  CARD
+  FULL
+  WEBP
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAID
+  FAILED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentStatus {
+  INITIATED
+  VERIFIED
+  FAILED
+}
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED_AMOUNT
+}
+
+enum Locale {
+  fa
+  en
+}
+
+enum AnalyticsEventType {
+  PRODUCT_VIEW
+  SEARCH_QUERY
+  SEARCH_RESULT_CLICK
+  ADD_TO_CART
+  REMOVE_FROM_CART
+  CHECKOUT_STARTED
+  PURCHASE_COMPLETED
+  DOWNLOAD_INITIATED
+}
+
+// ============================================================================
+// Identity
+// ============================================================================
+
+model User {
+  id             String    @id @default(uuid())
+  phone          String    @unique
+  phoneVerified  Boolean   @default(false) @map("phone_verified")
+  email          String?   @unique
+  passwordHash   String?   @map("password_hash") // nullable — OTP-only accounts are valid
+  fullName       String    @map("full_name")
+  role           UserRole  @default(CUSTOMER)
+  twoFactorEnabled Boolean @default(false) @map("two_factor_enabled") // mandatory for ADMIN, §6.1
+
+  addresses      Address[]
+  orders         Order[]
+  reviews        Review[]
+  wishlist       Wishlist?
+  cartItems      CartItem[]
+  blogComments   Comment[]
+  adminActivity  AdminActivityLog[]
+  analyticsEvents AnalyticsEvent[]
+
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  deletedAt      DateTime? @map("deleted_at") // soft delete, §4.6
+
+  @@index([deletedAt])
+  @@map("users")
+}
+
+model Address {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  province  String
+  city      String
+  line1     String
+  postalCode String? @map("postal_code")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@map("addresses")
+}
+
+// ============================================================================
+// Catalog
+// ============================================================================
+
+model Category {
+  id       String     @id @default(uuid())
+  slug     String     @unique
+  name     String // Persian default, denormalized for fast reads — §17
+  parentId String?    @map("parent_id")
+  parent   Category?  @relation("CategoryToCategory", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryToCategory")
+
+  products ProductCategory[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  deletedAt DateTime? @map("deleted_at") // soft delete, §4.6
+
+  @@index([parentId])
+  @@index([deletedAt])
+  @@map("categories")
+}
+
+model Tag {
+  id       String      @id @default(uuid())
+  slug     String      @unique
+  name     String
+  products ProductTag[]
+
+  @@map("tags")
+}
+
+model Product {
+  id             String        @id @default(uuid())
+  title          String // Persian default, denormalized for fast reads — §17
+  slug           String        @unique
+  description    String // Persian default, denormalized for fast reads — §17
+  priceToman     Int           @map("price_toman") // integer currency — §4.3, never a float
+  slideCount     Int           @map("slide_count") // denormalized, immutable per version — §4.3
+  status         ProductStatus @default(DRAFT)
+  downloadCount  Int           @default(0) @map("download_count") // cached aggregate — §4.3
+  avgRating      Float         @default(0) @map("avg_rating") // cached aggregate — §4.3
+  metadata       Json          @default("{}") // slide text stats, colors, AI-extracted keywords — §14
+
+  /// Nullable pgvector embedding — populated only once AI similarity search
+  /// (§13.3 / §14) is enabled. Column + index exist from day one so turning
+  /// the feature on later is a data-population job, not a schema migration
+  /// on a live, large table.
+  embedding      Unsupported("vector(1536)")?
+
+  files          ProductFile[]
+  previewImages  ProductPreviewImage[]
+  categories     ProductCategory[]
+  tags           ProductTag[]
+  reviews        Review[]
+  orderItems     OrderItem[]
+  cartItems      CartItem[]
+  wishlistItems  WishlistItem[]
+
+  publishedAt    DateTime?     @map("published_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+  deletedAt      DateTime?     @map("deleted_at") // soft delete, §4.6
+
+  @@index([status, publishedAt(sort: Desc)])
+  @@index([priceToman])
+  @@index([deletedAt])
+  @@map("products")
+}
+
+/// Generic translation table — §17. Adding English later means inserting
+/// rows here (locale = "en"), never a schema migration on Product/Category.
+model Translation {
+  id         String   @id @default(uuid())
+  entityType String   @map("entity_type") // "product" | "category" | "blog_post"
+  entityId   String   @map("entity_id")
+  locale     Locale
+  field      String // "title" | "description" | ...
+  value      String
+
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@unique([entityType, entityId, locale, field])
+  @@index([entityType, entityId])
+  @@map("translations")
+}
+
+/// Versioned, never overwritten — §4.3 / §11 requirement #2. OrderItem
+/// pins to a specific ProductFile.id at purchase time, so re-uploading a
+/// corrected/updated deck never changes what a past buyer already owns.
+model ProductFile {
+  id             String   @id @default(uuid())
+  productId      String   @map("product_id")
+  product        Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  storageKey     String   @map("storage_key") // private bucket only — §6.1
+  version        Int
+  fileSizeBytes  BigInt   @map("file_size_bytes")
+  checksumSha256 String   @map("checksum_sha256")
+  isActive       Boolean  @default(true) @map("is_active") // the version new purchases receive
+
+  orderItems     OrderItem[]
+
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@unique([productId, version])
+  @@index([productId, isActive])
+  @@map("product_files")
+}
+
+model ProductPreviewImage {
+  id         String         @id @default(uuid())
+  productId  String         @map("product_id")
+  product    Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant    PreviewVariant
+  storageKey String         @map("storage_key") // public bucket, served via CDN
+  width      Int
+  height     Int
+  sortOrder  Int            @default(0) @map("sort_order")
+
+  @@index([productId, variant, sortOrder])
+  @@map("product_preview_images")
+}
+
+model ProductCategory {
+  productId  String   @map("product_id")
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  categoryId String   @map("category_id")
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([productId, categoryId])
+  @@index([categoryId, productId])
+  @@map("product_categories")
+}
+
+model ProductTag {
+  productId String  @map("product_id")
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  tagId     String  @map("tag_id")
+  tag       Tag     @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([productId, tagId])
+  @@index([tagId, productId])
+  @@map("product_tags")
+}
+
+model Review {
+  id        String   @id @default(uuid())
+  productId String   @map("product_id")
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rating    Int // 1-5, validated at the DTO layer (§5.2), not DB-enforced beyond the range
+  body      String
+  isVerifiedPurchase Boolean @default(false) @map("is_verified_purchase")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  deletedAt DateTime? @map("deleted_at") // soft delete, §4.6 — moderation removal
+
+  @@unique([productId, userId]) // one review per user per product
+  @@index([productId, deletedAt])
+  @@map("reviews")
+}
+
+// ============================================================================
+// Commerce
+// ============================================================================
+
+model DiscountCode {
+  id            String       @id @default(uuid())
+  code          String       @unique
+  type          DiscountType
+  value         Int // percentage (0-100) or fixed Toman amount, per `type`
+  maxRedemptions Int?        @map("max_redemptions")
+  redemptionCount Int        @default(0) @map("redemption_count")
+  expiresAt     DateTime?    @map("expires_at")
+  isActive      Boolean      @default(true) @map("is_active")
+
+  orders        Order[]
+
+  createdAt     DateTime     @default(now()) @map("created_at")
+  deletedAt     DateTime?    @map("deleted_at") // soft delete, §4.6
+
+  @@index([deletedAt])
+  @@map("discount_codes")
+}
+
+model Order {
+  id             String        @id @default(uuid())
+  userId         String        @map("user_id")
+  user           User          @relation(fields: [userId], references: [id])
+  discountCodeId String?       @map("discount_code_id")
+  discountCode   DiscountCode? @relation(fields: [discountCodeId], references: [id])
+  status         OrderStatus   @default(PENDING_PAYMENT)
+  subtotalToman  Int           @map("subtotal_toman")
+  discountToman  Int           @default(0) @map("discount_toman")
+  totalToman     Int           @map("total_toman")
+  idempotencyKey String        @unique @map("idempotency_key") // §5.2 — prevents duplicate orders
+
+  items          OrderItem[]
+  payment        Payment?
+
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("orders")
+}
+
+/// License to download = an OrderItem whose Order.status is PAID (verified
+/// via Payment) — §4.3. No separate boolean "owns product" flag anywhere;
+/// this is the single source of truth, checked at the service layer.
+model OrderItem {
+  id            String       @id @default(uuid())
+  orderId       String       @map("order_id")
+  order         Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId     String       @map("product_id")
+  product       Product      @relation(fields: [productId], references: [id])
+  productFileId String       @map("product_file_id") // pinned version at purchase time — §4.3
+  productFile   ProductFile  @relation(fields: [productFileId], references: [id])
+  unitPriceToman Int         @map("unit_price_toman") // price at time of purchase, never re-derived
+
+  downloadTokens DownloadToken[]
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+model Payment {
+  id            String        @id @default(uuid())
+  orderId       String        @unique @map("order_id")
+  order         Order         @relation(fields: [orderId], references: [id])
+  gateway       String // "zarinpal" | "idpay" | ... — matches PAYMENT_PROVIDER adapters, §2
+  gatewayRefId  String        @unique @map("gateway_ref_id") // idempotent webhook verification
+  status        PaymentStatus @default(INITIATED)
+  amountToman   Int           @map("amount_toman")
+  verifiedAt    DateTime?     @map("verified_at")
+
+  createdAt     DateTime      @default(now()) @map("created_at")
+
+  @@map("payments")
+}
+
+/// Expiring, attempt-limited download link — §4.3, satisfies the
+/// "watermark + expiring links" piracy-protection decision from the SRS.
+model DownloadToken {
+  id              String    @id @default(uuid())
+  orderItemId     String    @map("order_item_id")
+  orderItem       OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  signedToken     String    @unique @map("signed_token")
+  expiresAt       DateTime  @map("expires_at")
+  attemptsUsed    Int       @default(0) @map("attempts_used")
+  attemptsAllowed Int       @default(5) @map("attempts_allowed")
+
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@map("download_tokens")
+}
+
+// ============================================================================
+// Wishlist / Cart
+// ============================================================================
+
+model Wishlist {
+  id     String         @id @default(uuid())
+  userId String         @unique @map("user_id")
+  user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items  WishlistItem[]
+
+  @@map("wishlists")
+}
+
+model WishlistItem {
+  wishlistId String   @map("wishlist_id")
+  wishlist   Wishlist @relation(fields: [wishlistId], references: [id], onDelete: Cascade)
+  productId  String   @map("product_id")
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  addedAt    DateTime @default(now()) @map("added_at")
+
+  @@id([wishlistId, productId])
+  @@map("wishlist_items")
+}
+
+model CartItem {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId String   @map("product_id")
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now()) @map("created_at") // used by abandoned-cart detection, §18
+
+  @@unique([userId, productId])
+  @@index([createdAt])
+  @@map("cart_items")
+}
+
+// ============================================================================
+// Content
+// ============================================================================
+
+model BlogPost {
+  id          String    @id @default(uuid())
+  slug        String    @unique
+  title       String // Persian default — §17
+  body        String // Persian default — §17
+  publishedAt DateTime? @map("published_at")
+
+  comments    Comment[]
+
+  createdAt   DateTime  @default(now()) @map("created_at")
+  deletedAt   DateTime? @map("deleted_at") // soft delete, §4.6
+
+  @@index([deletedAt])
+  @@map("blog_posts")
+}
+
+model Comment {
+  id         String    @id @default(uuid())
+  blogPostId String    @map("blog_post_id")
+  blogPost   BlogPost  @relation(fields: [blogPostId], references: [id], onDelete: Cascade)
+  userId     String    @map("user_id")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  body       String
+  isApproved Boolean   @default(false) @map("is_approved") // moderation queue, §11 Phase 4
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  deletedAt  DateTime? @map("deleted_at") // soft delete, §4.6
+
+  @@index([blogPostId, isApproved])
+  @@map("comments")
+}
+
+// ============================================================================
+// Platform: audit, admin activity, analytics, feature flags
+// ============================================================================
+
+/// Field-level "what happened to this record" — §4.6. Append-only, written
+/// automatically by a Prisma middleware, never hand-called from services.
+model AuditLog {
+  id         String   @id @default(uuid())
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  action     String // "create" | "update" | "soft_delete"
+  actorId    String?  @map("actor_id") // nullable — system-initiated changes (e.g. cached-aggregate recompute)
+  before     Json?
+  after      Json?
+
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId])
+  @@index([actorId])
+  @@map("audit_logs")
+}
+
+/// Human-readable "what did this admin do" — §4.6, distinct from AuditLog.
+/// Written explicitly at the point admin actions happen; surfaced as a
+/// readable feed at GET /admin/activity-log (§5.1).
+model AdminActivityLog {
+  id          String   @id @default(uuid())
+  adminId     String   @map("admin_id")
+  admin       User     @relation(fields: [adminId], references: [id])
+  action      String // e.g. "product.published", "order.refunded", "feature_flag.updated"
+  description String // human-readable summary, e.g. "Published product \"...\""
+  metadata    Json     @default("{}")
+
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([adminId, createdAt(sort: Desc)])
+  @@map("admin_activity_logs")
+}
+
+/// Single append-only event table — §18. A new metric later is a new
+/// `type` value and a dashboard query, not a new migration. Partitioned
+/// by month from the start since event tables grow fastest.
+model AnalyticsEvent {
+  id        String             @id @default(uuid())
+  type      AnalyticsEventType
+  userId    String?            @map("user_id")
+  user      User?              @relation(fields: [userId], references: [id])
+  productId String?            @map("product_id")
+  sessionId String             @map("session_id")
+  metadata  Json               @default("{}") // e.g. { query: "...", resultCount: 12 } for SEARCH_QUERY
+
+  createdAt DateTime           @default(now()) @map("created_at")
+
+  @@index([type, createdAt])
+  @@index([productId, type])
+  @@index([sessionId])
+  @@map("analytics_events")
+}
+
+/// §19 — self-hosted feature flags, cached in Redis by the service layer.
+model FeatureFlag {
+  key                 String   @id
+  enabled             Boolean  @default(false)
+  rolloutPercentage   Int      @default(0) @map("rollout_percentage") // 0-100
+  enabledForUserIds   Json     @default("[]") @map("enabled_for_user_ids") // string[] — explicit allow-list
+  description         String
+
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("feature_flags")
+}

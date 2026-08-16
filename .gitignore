@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+.next/
+out/
+.turbo/
+
+# Env files (never commit real secrets)
+.env
+.env.local
+.env.development
+.env.staging
+.env.production
+!.env.example
+
+# Test / coverage
+coverage/
+*.lcov
+
+# Prisma
+packages/database/prisma/dev.db
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Misc
+*.tsbuildinfo
+.eslintcache

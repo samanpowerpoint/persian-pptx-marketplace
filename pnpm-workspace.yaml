@@ -1,0 +1,30 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+# Moved from package.json's "pnpm" field — pnpm 10.5+ no longer reads
+# pnpm-specific settings there; they belong here instead. Same key,
+# same values, relocated only. See root package.json history / chat
+# for why this exists: Prisma's postinstall (which runs `prisma
+# generate`) is a build script pnpm blocks by default, and without this
+# allow-list it silently never runs.
+onlyBuiltDependencies:
+  - "@prisma/client"
+  - "@prisma/engines"
+  - "prisma"
+
+# Forces a single, consistent `pino` version across the entire dependency
+# tree — including the copy `pino-http` bundles internally as its own
+# transitive dependency. Without this, pnpm's strict, non-hoisted linking
+# can legitimately resolve two DIFFERENT physical copies of `pino` (one
+# for pino-http's own use, a possibly-different one for anything else
+# that depends on it), and TypeScript then sees two structurally
+# different `Logger<...>` types — even when both satisfy pino-http's own
+# declared semver range. This is a confirmed, documented incompatibility
+# class (see pinojs/pino-http#378) that surfaces as pino-http's `Options`
+# type becoming impossible to satisfy. Pinning here (matching the exact
+# version pinned directly in apps/api/package.json) guarantees only one
+# physical `pino` package ever exists, eliminating the duplicate-type
+# problem at its source rather than working around a symptom of it.
+overrides:
+  pino: "9.6.0"
